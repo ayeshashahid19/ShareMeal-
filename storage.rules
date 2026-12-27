@@ -1,0 +1,27 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function owner(userId) { return request.auth != null && request.auth.uid == userId; }
+    function image() {
+      return request.resource.size < 5 * 1024 * 1024 && request.resource.contentType.matches('image/.*');
+    }
+    function isAdmin() {
+      return request.auth != null
+        && firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    match /donation_images/{userId}/{file} {
+      allow read: if request.auth != null;
+      allow create: if owner(userId) && image();
+    }
+    match /delivery_proofs/{userId}/{file} {
+      allow read: if request.auth != null;
+      allow create: if owner(userId) && image();
+    }
+    // Verification documents are private: only the owner and admins can open them.
+    match /verification/{userId}/{file} {
+      allow read: if owner(userId) || isAdmin();
+      allow create: if owner(userId) && image();
+    }
+  }
+}

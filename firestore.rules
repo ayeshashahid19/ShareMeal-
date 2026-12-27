@@ -1,0 +1,427 @@
+rules_version = '2';
+
+// ShareMeal security rules.
+//
+// All critical business logic is enforced HERE, on the server. The app performs
+// each step as an atomic transaction, and these rules compare the state before
+// (get) and after (getAfter) the transaction. A modified app therefore cannot
+// over-reserve food, skip a workflow step or invent verified deliveries.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- helpers ----------
+    function signedIn() { return request.auth != null; }
+    function uid() { return request.auth.uid; }
+    function userPath(id) { return /databases/$(database)/documents/users/$(id); }
+    function me() { return get(userPath(uid())).data; }
+    function donationPath(id) { return /databases/$(database)/documents/donations/$(id); }
+    function requestPath(id) { return /databases/$(database)/documents/donation_requests/$(id); }
+    function deliveryPath(id) { return /databases/$(database)/documents/deliveries/$(id); }
+
+    function active() { return signedIn() && me().suspended == false; }
+    function isAdmin() { return active() && me().role == 'admin'; }
+    // A verified, non-suspended member of the given role.
+    function verified(role) {
+      return active() && me().role == role && me().verificationStatus == 'verified';
+    }
+    function str(v, min, max) { return v is string && v.size() >= min && v.size() <= max; }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+    function now(field) { return request.resource.data[field] == request.time; }
+
+    // ---------- users ----------
+    match /users/{userId} {
+      allow read: if signedIn() && (uid() == userId || isAdmin());
+
+      allow create: if signedIn() && uid() == userId
+        && request.resource.data.keys().hasOnly(['role', 'name', 'email', 'phone', 'city', 'area',
+             'address', 'organizationName', 'registrationNumber', 'description', 'location',
+             'verificationStatus', 'verificationNote', 'verificationDocPath', 'suspended',
+             'verifiedDeliveries', 'lastVerifiedDeliveryId', 'createdAt', 'updatedAt'])
+        // 'admin' can never be self-assigned.
+        && request.resource.data.role in ['restaurant', 'ngo', 'volunteer']
+        && request.resource.data.email == request.auth.token.email
+        && str(request.resource.data.name, 2, 80)
+        && request.resource.data.verificationStatus == 'unsubmitted'
+        && request.resource.data.suspended == false
+        && request.resource.data.verifiedDeliveries == 0
+        && request.resource.data.lastVerifiedDeliveryId == null
+        && now('createdAt');
+
+      allow update: if ownProfileUpdate(userId) || adminUserUpdate(userId) || countVerifiedDelivery(userId);
+      allow delete: if false;
+
+      match /devices/{deviceId} {
+        allow read, write: if signedIn() && uid() == userId;
+      }
+    }
+
+    function ownProfileUpdate(userId) {
+      return active() && uid() == userId
+        && changed().hasOnly(['name', 'phone', 'city', 'area', 'address', 'organizationName',
+             'registrationNumber', 'description', 'location', 'verificationDocPath',
+             'verificationStatus', 'updatedAt'])
+        && str(request.resource.data.name, 2, 80)
+        // The only self-service status change is submitting for review.
+        && (request.resource.data.verificationStatus == resource.data.verificationStatus
+            || (resource.data.verificationStatus in ['unsubmitted', 'rejected']
+                && request.resource.data.verificationStatus == 'pending'))
+        // Identity details are locked once verified or under review.
+        && (resource.data.verificationStatus in ['unsubmitted', 'rejected']
+            || !changed().hasAny(['organizationName', 'registrationNumber', 'verificationDocPath']));
+    }
+
+    function adminUserUpdate(userId) {
+      return isAdmin() && uid() != userId
+        && changed().hasOnly(['verificationStatus', 'verificationNote', 'suspended', 'updatedAt'])
+        && request.resource.data.verificationStatus in ['unsubmitted', 'pending', 'verified', 'rejected']
+        && request.resource.data.suspended is bool;
+    }
+
+    // An NGO may add exactly 1 to a volunteer's count, and only in the same
+    // transaction that moves that volunteer's delivery from delivered to verified.
+    // Because 'verified' is final, one delivery can never be counted twice.
+    function countVerifiedDelivery(userId) {
+      let id = request.resource.data.lastVerifiedDeliveryId;
+      let before = get(deliveryPath(id)).data;
+      return verified('ngo')
+        && changed().hasOnly(['verifiedDeliveries', 'lastVerifiedDeliveryId', 'updatedAt'])
+        && request.resource.data.verifiedDeliveries == resource.data.verifiedDeliveries + 1
+        && before.status == 'delivered'
+        && before.volunteerId == userId
+        && before.ngoId == uid()
+        && getAfter(deliveryPath(id)).data.status == 'verified';
+    }
+
+    // ---------- donations ----------
+    match /donations/{donationId} {
+      allow read: if active();
+
+      allow create: if verified('restaurant')
+        && request.resource.data.restaurantId == uid()
+        && validDonationContent(request.resource.data)
+        && request.resource.data.availableQuantity == request.resource.data.totalQuantity
+        && request.resource.data.reservedQuantity == 0
+        && request.resource.data.deliveredQuantity == 0
+        && request.resource.data.status == 'available'
+        && request.resource.data.lastRequestId == null
+        && request.resource.data.pickupDeadline > request.time
+        && now('createdAt');
+
+      allow update: if editDonation() || closeDonation()
+        || reserveForRequest(donationId) || releaseReservation(donationId) || completeReservation(donationId);
+      allow delete: if false;
+    }
+
+    function validDonationContent(d) {
+      return str(d.title, 3, 80) && str(d.category, 2, 40) && str(d.description, 0, 1000)
+        && str(d.unit, 2, 20) && str(d.address, 3, 200) && str(d.city, 2, 60)
+        && str(d.storage, 0, 200) && str(d.allergens, 0, 200)
+        && d.totalQuantity is int && d.totalQuantity > 0 && d.totalQuantity <= 100000
+        && d.preparedAt is timestamp && d.expiresAt is timestamp && d.pickupDeadline is timestamp
+        && d.preparedAt < d.expiresAt && d.pickupDeadline <= d.expiresAt
+        && (d.location == null || d.location is latlng);
+    }
+
+    // Content may change only while nothing has been reserved or handed over.
+    function editDonation() {
+      let d = request.resource.data;
+      return verified('restaurant') && resource.data.restaurantId == uid()
+        && resource.data.status == 'available'
+        && resource.data.reservedQuantity == 0 && resource.data.deliveredQuantity == 0
+        && changed().hasOnly(['title', 'category', 'description', 'totalQuantity', 'availableQuantity',
+             'unit', 'preparedAt', 'expiresAt', 'pickupDeadline', 'storage', 'allergens', 'imageUrl',
+             'address', 'city', 'area', 'location', 'updatedAt'])
+        && validDonationContent(d)
+        && d.availableQuantity == d.totalQuantity
+        && d.pickupDeadline > request.time;
+    }
+
+    function closeDonation() {
+      return ((active() && resource.data.restaurantId == uid()) || isAdmin())
+        && resource.data.status in ['available', 'reserved']
+        && request.resource.data.status == 'closed'
+        && changed().hasOnly(['status', 'updatedAt']);
+    }
+
+    function quantityFields() {
+      return changed().hasOnly(['availableQuantity', 'reservedQuantity', 'deliveredQuantity',
+        'status', 'lastRequestId', 'updatedAt']);
+    }
+
+    function reserveForRequest(donationId) {
+      let d = request.resource.data;
+      let old = resource.data;
+      let before = get(requestPath(d.lastRequestId)).data;
+      return verified('restaurant') && old.restaurantId == uid() && quantityFields()
+        && old.status == 'available' && old.pickupDeadline > request.time
+        && before.donationId == donationId && before.status == 'pending'
+        && getAfter(requestPath(d.lastRequestId)).data.status == 'approved'
+        && d.availableQuantity == old.availableQuantity - before.quantity
+        && d.availableQuantity >= 0
+        && d.reservedQuantity == old.reservedQuantity + before.quantity
+        && d.deliveredQuantity == old.deliveredQuantity
+        && d.status == (d.availableQuantity == 0 ? 'reserved' : 'available');
+    }
+
+    function releaseReservation(donationId) {
+      let d = request.resource.data;
+      let old = resource.data;
+      let before = get(requestPath(d.lastRequestId)).data;
+      return active() && quantityFields()
+        && before.donationId == donationId && before.ngoId == uid()
+        && before.status in ['approved', 'scheduled', 'delivery']
+        && getAfter(requestPath(d.lastRequestId)).data.status == 'cancelled'
+        && d.availableQuantity == old.availableQuantity + before.quantity
+        && d.reservedQuantity == old.reservedQuantity - before.quantity
+        && d.deliveredQuantity == old.deliveredQuantity
+        && d.status == (old.status == 'closed' ? 'closed' : 'available');
+    }
+
+    function completeReservation(donationId) {
+      let d = request.resource.data;
+      let old = resource.data;
+      let before = get(requestPath(d.lastRequestId)).data;
+      return verified('ngo') && quantityFields()
+        && before.donationId == donationId && before.ngoId == uid()
+        && before.status in ['scheduled', 'delivery']
+        && getAfter(requestPath(d.lastRequestId)).data.status == 'completed'
+        && d.availableQuantity == old.availableQuantity
+        && d.reservedQuantity == old.reservedQuantity - before.quantity
+        && d.deliveredQuantity == old.deliveredQuantity + before.quantity
+        && d.status == ((d.reservedQuantity == 0 && (d.availableQuantity == 0 || old.status == 'closed'))
+             ? 'completed' : old.status);
+    }
+
+    // ---------- donation requests ----------
+    // The ID is always {donationId}_{ngoId}, so an NGO cannot request twice.
+    match /donation_requests/{requestId} {
+      allow read: if signedIn() && (resource == null
+        || resource.data.ngoId == uid() || resource.data.restaurantId == uid() || isAdmin());
+
+      allow create: if validNewRequest(requestId);
+      allow update: if (resource.data.status == 'cancelled' && resource.data.ngoId == uid() && validNewRequest(requestId))
+        || approveRequest(requestId) || rejectRequest() || scheduleRequest()
+        || startDelivery(requestId) || cancelRequest(requestId) || completeRequest(requestId);
+      allow delete: if false;
+    }
+
+    function validNewRequest(requestId) {
+      let r = request.resource.data;
+      let d = get(donationPath(r.donationId)).data;
+      return verified('ngo') && r.ngoId == uid()
+        && requestId == r.donationId + '_' + uid()
+        && r.status == 'pending' && r.deliveryMethod == null && r.scheduledAt == null
+        && r.quantity is int && r.quantity > 0 && r.quantity <= d.availableQuantity
+        && d.status == 'available' && d.pickupDeadline > request.time
+        && r.restaurantId == d.restaurantId && r.donationTitle == d.title && r.unit == d.unit
+        && r.pickupDeadline == d.pickupDeadline
+        && r.pickupAddress == d.address
+        && str(r.note, 0, 500) && str(r.ngoName, 2, 120)
+        && now('createdAt');
+    }
+
+    function requestStep(from, to, fields) {
+      return resource.data.status in from && request.resource.data.status == to
+        && changed().hasOnly(fields.concat(['status', 'updatedAt']));
+    }
+
+    // Approval is valid only when the donation reserves this exact request.
+    function approveRequest(requestId) {
+      return requestStep(['pending'], 'approved', [])
+        && verified('restaurant') && resource.data.restaurantId == uid()
+        && getAfter(donationPath(resource.data.donationId)).data.lastRequestId == requestId
+        && getAfter(donationPath(resource.data.donationId)).data.availableQuantity
+           == get(donationPath(resource.data.donationId)).data.availableQuantity - resource.data.quantity;
+    }
+
+    function rejectRequest() {
+      return requestStep(['pending'], 'rejected', ['rejectReason'])
+        && active() && resource.data.restaurantId == uid()
+        && str(request.resource.data.rejectReason, 0, 300);
+    }
+
+    function scheduleRequest() {
+      return requestStep(['approved'], 'scheduled', ['deliveryMethod', 'scheduledAt'])
+        && verified('ngo') && resource.data.ngoId == uid()
+        && request.resource.data.deliveryMethod == 'self'
+        && request.resource.data.scheduledAt is timestamp
+        && request.resource.data.scheduledAt <= resource.data.pickupDeadline;
+    }
+
+    function startDelivery(requestId) {
+      return requestStep(['approved'], 'delivery', ['deliveryMethod'])
+        && verified('ngo') && resource.data.ngoId == uid()
+        && request.resource.data.deliveryMethod == 'volunteer'
+        && getAfter(deliveryPath(requestId)).data.status == 'open';
+    }
+
+    // Cancelling an approved request must give the food back to the donation.
+    function cancelRequest(requestId) {
+      let donation = donationPath(resource.data.donationId);
+      return requestStep(['pending', 'approved', 'scheduled', 'delivery'], 'cancelled', [])
+        && active() && resource.data.ngoId == uid()
+        && (resource.data.status == 'pending'
+            || (getAfter(donation).data.lastRequestId == requestId
+                && getAfter(donation).data.availableQuantity
+                   == get(donation).data.availableQuantity + resource.data.quantity))
+        && (resource.data.status != 'delivery'
+            || getAfter(deliveryPath(requestId)).data.status == 'cancelled');
+    }
+
+    function completeRequest(requestId) {
+      let donation = donationPath(resource.data.donationId);
+      return requestStep(['scheduled', 'delivery'], 'completed', ['completedAt'])
+        && verified('ngo') && resource.data.ngoId == uid()
+        && getAfter(donation).data.lastRequestId == requestId
+        && getAfter(donation).data.deliveredQuantity
+           == get(donation).data.deliveredQuantity + resource.data.quantity
+        && (resource.data.status == 'scheduled'
+            || getAfter(deliveryPath(requestId)).data.status == 'verified');
+    }
+
+    // ---------- deliveries ----------
+    // A delivery shares its request's ID, so a request has at most one task.
+    match /deliveries/{deliveryId} {
+      allow read: if signedIn() && (resource == null
+        || resource.data.ngoId == uid() || resource.data.restaurantId == uid()
+        || resource.data.volunteerId == uid()
+        || (resource.data.status == 'open' && verified('volunteer')) || isAdmin());
+
+      allow create: if newDelivery(deliveryId);
+      allow update: if (resource.data.status == 'cancelled' && newDelivery(deliveryId))
+        || acceptDelivery() || releaseDelivery()
+        || volunteerStep('accepted', 'picked_up', ['pickedUpAt'])
+        || finishDelivery() || cancelDelivery(deliveryId) || verifyDelivery(deliveryId);
+      allow delete: if false;
+    }
+
+    function newDelivery(deliveryId) {
+      let d = request.resource.data;
+      let r = get(requestPath(deliveryId)).data;
+      return verified('ngo') && d.ngoId == uid() && r.ngoId == uid()
+        && r.status == 'approved'
+        && getAfter(requestPath(deliveryId)).data.status == 'delivery'
+        && d.status == 'open' && d.volunteerId == null && d.volunteerName == null
+        && d.requestId == deliveryId && d.donationId == r.donationId
+        && d.restaurantId == r.restaurantId && d.quantity == r.quantity
+        && d.proofNote == null && d.proofImageUrl == null
+        && now('createdAt');
+    }
+
+    function deliveryStep(from, to, fields) {
+      return resource.data.status == from && request.resource.data.status == to
+        && changed().hasOnly(fields.concat(['status', 'updatedAt']));
+    }
+
+    function acceptDelivery() {
+      return deliveryStep('open', 'accepted', ['volunteerId', 'volunteerName', 'acceptedAt'])
+        && verified('volunteer')
+        && request.resource.data.volunteerId == uid()
+        && request.resource.data.volunteerName == me().name
+        && resource.data.pickupDeadline > request.time;
+    }
+
+    function releaseDelivery() {
+      return deliveryStep('accepted', 'open', ['volunteerId', 'volunteerName', 'acceptedAt'])
+        && active() && resource.data.volunteerId == uid()
+        && request.resource.data.volunteerId == null
+        && request.resource.data.volunteerName == null;
+    }
+
+    function volunteerStep(from, to, fields) {
+      return deliveryStep(from, to, fields)
+        && verified('volunteer') && resource.data.volunteerId == uid();
+    }
+
+    function finishDelivery() {
+      return volunteerStep('picked_up', 'delivered', ['proofNote', 'proofImageUrl', 'deliveredAt'])
+        && str(request.resource.data.proofNote, 3, 500);
+    }
+
+    function cancelDelivery(deliveryId) {
+      return deliveryStep('open', 'cancelled', [])
+        && active() && resource.data.ngoId == uid()
+        && getAfter(requestPath(deliveryId)).data.status == 'cancelled';
+    }
+
+    // Only the receiving NGO can verify, and the volunteer must be credited.
+    function verifyDelivery(deliveryId) {
+      return deliveryStep('delivered', 'verified', ['verifiedAt'])
+        && verified('ngo') && resource.data.ngoId == uid()
+        && getAfter(requestPath(deliveryId)).data.status == 'completed'
+        && getAfter(userPath(resource.data.volunteerId)).data.lastVerifiedDeliveryId == deliveryId;
+    }
+
+    // ---------- certificates ----------
+    // Two per volunteer. The document ID says which one:
+    //   {uid}_first = after 1 verified delivery, {uid} = after 50.
+    match /certificates/{certId} {
+      allow read: if signedIn() && (certId in [uid(), uid() + '_first'] || isAdmin());
+      allow create: if validCertificateRequest(certId);
+      allow update: if (resource.data.status == 'rejected' && validCertificateRequest(certId))
+        || (isAdmin() && resource.data.status == 'pending'
+            && request.resource.data.status in ['approved', 'rejected']
+            && changed().hasOnly(['status', 'adminNote', 'certificateNumber', 'reviewedAt', 'updatedAt'])
+            && (request.resource.data.status == 'rejected'
+                || get(userPath(resource.data.volunteerId)).data.verifiedDeliveries
+                  >= certificateTarget(certId, resource.data.volunteerId)));
+      allow delete: if false;
+    }
+
+    function certificateTarget(certId, volunteerId) {
+      return certId == volunteerId + '_first' ? 1 : 50;
+    }
+
+    function validCertificateRequest(certId) {
+      let c = request.resource.data;
+      return certId in [uid(), uid() + '_first'] && verified('volunteer')
+        && me().verifiedDeliveries >= certificateTarget(certId, uid())
+        && c.keys().hasOnly(['volunteerId', 'volunteerName', 'verifiedDeliveries', 'status',
+             'adminNote', 'certificateNumber', 'createdAt', 'reviewedAt', 'updatedAt'])
+        && c.volunteerId == uid() && c.volunteerName == me().name
+        && c.verifiedDeliveries == me().verifiedDeliveries
+        && c.status == 'pending' && c.certificateNumber == null && c.adminNote == null
+        && now('createdAt');
+    }
+
+    // ---------- notifications ----------
+    match /notifications/{id} {
+      allow read: if signedIn() && (resource == null || resource.data.userId == uid());
+      allow create: if active()
+        && request.resource.data.keys().hasOnly(['userId', 'type', 'title', 'body', 'refId', 'read', 'createdBy', 'createdAt'])
+        && request.resource.data.createdBy == uid()
+        && request.resource.data.read == false
+        && str(request.resource.data.title, 1, 100) && str(request.resource.data.body, 1, 300)
+        && now('createdAt')
+        && (request.resource.data.userId == uid() || isAdmin()
+            || shareRequest(request.resource.data.refId, request.resource.data.userId));
+      allow update: if signedIn() && resource.data.userId == uid() && changed().hasOnly(['read']);
+      allow delete: if signedIn() && resource.data.userId == uid();
+    }
+
+    // Sender and recipient must both take part in the same donation request.
+    function shareRequest(requestId, recipient) {
+      let r = get(requestPath(requestId)).data;
+      return (uid() in [r.ngoId, r.restaurantId] || isDeliveryVolunteer(requestId, uid()))
+        && (recipient in [r.ngoId, r.restaurantId] || isDeliveryVolunteer(requestId, recipient));
+    }
+    function isDeliveryVolunteer(requestId, id) {
+      return exists(deliveryPath(requestId)) && get(deliveryPath(requestId)).data.volunteerId == id;
+    }
+
+    // ---------- reports ----------
+    match /reports/{id} {
+      allow read: if signedIn() && (resource.data.reporterId == uid() || isAdmin());
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['reporterId', 'reporterName', 'reporterRole', 'category',
+             'subject', 'description', 'refId', 'status', 'adminNote', 'createdAt', 'updatedAt'])
+        && request.resource.data.reporterId == uid()
+        && request.resource.data.status == 'open' && request.resource.data.adminNote == null
+        && str(request.resource.data.subject, 3, 120) && str(request.resource.data.description, 10, 2000)
+        && now('createdAt');
+      allow update: if isAdmin() && changed().hasOnly(['status', 'adminNote', 'updatedAt'])
+        && request.resource.data.status in ['open', 'reviewing', 'resolved'];
+      allow delete: if false;
+    }
+  }
+}
